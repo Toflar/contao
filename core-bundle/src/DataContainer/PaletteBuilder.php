@@ -15,8 +15,8 @@ namespace Contao\CoreBundle\DataContainer;
 use Contao\CoreBundle\Exception\AccessDeniedException;
 use Contao\CoreBundle\Framework\ContaoFramework;
 use Contao\CoreBundle\Security\ContaoCorePermissions;
+use Contao\CoreBundle\Util\ArrayTree;
 use Contao\DataContainer;
-use Contao\StringUtil;
 use Contao\System;
 use Doctrine\DBAL\Connection;
 use Symfony\Bundle\SecurityBundle\Security;
@@ -150,76 +150,103 @@ class PaletteBuilder
      */
     public function getBoxes(string $palette, string $table, bool $addMetaFields = false): array
     {
-        $boxes = [];
+        $boxes = new Palette($palette)->getBoxes();
         $fieldsetStates = $this->getFieldsetStates($table);
 
-        // Add meta fields if the current user is an administrator
-        if ($addMetaFields && $this->security->isGranted('ROLE_ADMIN')) {
-            $adminFields = $this->getAdminFields($table);
-
-            if ([] !== $adminFields) {
-                $boxes[-1] = [
-                    'key' => '',
-                    'class' => '',
-                    'fields' => $adminFields,
-                ];
+        foreach ($boxes as $index => $box) {
+            // Convert the ":hide" suffix from the DCA
+            if ('hide' === $box['class']) {
+                $boxes[$index]['class'] = 'collapsed';
             }
-        }
 
-        foreach (StringUtil::trimsplit(';', $palette) as $k => $v) {
-            $emptyCount = 1;
+            // Override the class if the session has a state
+            if ('' !== $box['key'] && isset($fieldsetStates[$box['key']])) {
+                $boxes[$index]['class'] = $fieldsetStates[$box['key']] ? '' : 'collapsed';
+            }
 
-            $boxes[$k] = [
-                'key' => '',
-                'class' => '',
-                'fields' => [],
-            ];
+            $fields = [];
+            $hasFields = false;
 
-            foreach (StringUtil::trimsplit(',', $v) as $vv) {
-                // Legend start/stop marker
-                if (preg_match('/^{.*}$/', $vv)) {
-                    [$key, $class] = explode(':', substr($vv, 1, -1)) + ['', ''];
-
-                    // Convert the ":hide" suffix from the DCA
-                    if ('hide' === $class) {
-                        $class = 'collapsed';
-                    }
-
-                    // Override the class if the session has a state
-                    if (isset($fieldsetStates[$key])) {
-                        $class = ($fieldsetStates[$key] ? '' : 'collapsed');
-                    }
-
-                    $boxes[$k]['key'] = $key;
-                    $boxes[$k]['class'] = $class;
-
-                    continue;
-                }
-
-                if (preg_match('/^\[.*]$/', $vv)) {
+            foreach ($box['fields'] as $field) {
+                if (preg_match('/^\[.*]$/', $field)) {
                     // Do not count subpalette start/stop markers when checking if box is empty
-                    ++$emptyCount;
-                } elseif (
-                    !\is_array($GLOBALS['TL_DCA'][$table]['fields'][$vv] ?? null)
-                    || (
-                        DataContainer::isFieldExcluded($table, $vv)
-                        && !$this->security->isGranted(ContaoCorePermissions::USER_CAN_EDIT_FIELD_OF_TABLE, $table.'::'.$vv)
-                    )
-                ) {
-                    // Skip the field if it does not exist or is excluded for current user
-                    continue;
+                    $fields[] = $field;
+                } elseif ($this->canAccessField($table, $field)) {
+                    $fields[] = $field;
+                    $hasFields = true;
                 }
-
-                $boxes[$k]['fields'][] = $vv;
             }
 
             // Unset a box if it does not contain any fields
-            if (\count($boxes[$k]['fields']) < $emptyCount) {
-                unset($boxes[$k]);
+            if ($hasFields) {
+                $boxes[$index]['fields'] = $fields;
+            } else {
+                unset($boxes[$index]);
             }
         }
 
+        // Add meta fields if the current user is an administrator
+        if ($addMetaFields && [] !== ($adminFields = $this->getAdminFields($table))) {
+            $boxes = [-1 => ['key' => '', 'class' => '', 'fields' => $adminFields]] + $boxes;
+        }
+
         return $boxes;
+    }
+
+    /**
+     * @param iterable<string> $palettes Resolved palettes of records the user can update
+     *
+     * @return list<string> Editable top-level fields from any palette, including administrator metadata, in DCA order
+     */
+    public function getTopLevelFieldNames(iterable $palettes, string $table): array
+    {
+        $available = null;
+
+        foreach ($palettes as $definition) {
+            $available ??= array_fill_keys($this->getAdminFields($table), true);
+
+            foreach (new Palette($definition)->getFieldTree() as $node) {
+                if (\is_string($node)) {
+                    $available[$node] = true;
+                }
+            }
+        }
+
+        $fields = array_keys(array_intersect_key($GLOBALS['TL_DCA'][$table]['fields'] ?? [], $available ?? []));
+
+        return array_values(array_filter($fields, fn (string $field) => $this->isEditableField($table, $field)));
+    }
+
+    /**
+     * Return matching fields and their active subpalettes.
+     *
+     * @param list<string> $fieldNames
+     */
+    public function getFieldTreeForFields(string $palette, string $table, array $fieldNames): ArrayTree
+    {
+        $includedFields = [];
+
+        $tree = new Palette($palette)->getFieldTree()->filter(
+            function (string $fieldName, array $selectorPath) use ($table, $fieldNames, &$includedFields): bool {
+                // Include subpalette fields when their parent selector is included
+                $parentIsIncluded = [] !== $selectorPath && isset($includedFields[end($selectorPath)]);
+                $included = ($parentIsIncluded || \in_array($fieldName, $fieldNames, true)) && $this->isEditableField($table, $fieldName);
+
+                if ($included) {
+                    $includedFields[$fieldName] = true;
+                }
+
+                return $included;
+            },
+        );
+
+        foreach (array_reverse($this->getAdminFields($table)) as $field) {
+            if (\in_array($field, $fieldNames, true) && $this->isEditableField($table, $field)) {
+                $tree->prependContentNode($field);
+            }
+        }
+
+        return $tree;
     }
 
     /**
@@ -245,6 +272,22 @@ class PaletteBuilder
         return array_filter($return);
     }
 
+    private function canAccessField(string $table, string $field): bool
+    {
+        // Skip the field if it does not exist or is excluded for the current user
+        return \is_array($GLOBALS['TL_DCA'][$table]['fields'][$field] ?? null)
+            && (!DataContainer::isFieldExcluded($table, $field) || $this->security->isGranted(ContaoCorePermissions::USER_CAN_EDIT_FIELD_OF_TABLE, $table.'::'.$field));
+    }
+
+    private function isEditableField(string $table, string $field): bool
+    {
+        $config = $GLOBALS['TL_DCA'][$table]['fields'][$field] ?? [];
+
+        return $this->canAccessField($table, $field)
+            && !($config['eval']['doNotShow'] ?? false)
+            && (isset($config['inputType']) || \is_array($config['input_field_callback'] ?? null) || \is_callable($config['input_field_callback'] ?? null));
+    }
+
     private function getFieldsetStates(string $table): array
     {
         /** @var AttributeBag $objSessionBag */
@@ -256,6 +299,10 @@ class PaletteBuilder
 
     private function getAdminFields(string $table): array
     {
+        if (!$this->security->isGranted('ROLE_ADMIN')) {
+            return [];
+        }
+
         $adminFields = [];
         $table = $this->connection->createSchemaManager()->introspectTableByUnquotedName($table);
 

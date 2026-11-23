@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace Contao\CoreBundle\Tests\DataContainer;
 
 use Contao\CoreBundle\DataContainer\Palette;
+use Contao\CoreBundle\DataContainer\PaletteManipulator;
 use Contao\CoreBundle\DataContainer\PalettePositionException;
 use Contao\CoreBundle\Tests\TestCase;
 
@@ -39,6 +40,136 @@ class PaletteTest extends TestCase
 
         $this->assertSame($paletteString, (string) $palette);
         $this->assertSame($paletteString, $palette->toString());
+    }
+
+    public function testBoxesPreserveTheDeclaredLegendsAndClasses(): void
+    {
+        $palette = new Palette('{settings:hide},title;alias;{settings:custom},enabled,[enabled],detail,[EOF]');
+
+        $this->assertSame(
+            [
+                ['key' => 'settings', 'class' => 'hide', 'fields' => ['title']],
+                ['key' => '', 'class' => '', 'fields' => ['alias']],
+                ['key' => 'settings', 'class' => 'custom', 'fields' => ['enabled', '[enabled]', 'detail', '[EOF]']],
+            ],
+            $palette->getBoxes(),
+        );
+    }
+
+    public function testReadingTheIndexedPalettePreservesDeclaredBoxes(): void
+    {
+        $palette = new Palette('{settings:collapsed},title;alias,{details:custom}');
+
+        $boxes = [
+            ['key' => 'settings', 'class' => 'collapsed', 'fields' => ['title']],
+            ['key' => 'details', 'class' => 'custom', 'fields' => ['alias']],
+        ];
+
+        $this->assertTrue($palette->hasLegend('settings'));
+        $this->assertTrue($palette->hasField('title', 'settings'));
+        $this->assertSame(0, $palette->getLegendForField('alias'));
+        $this->assertSame('{settings:hide},title;alias,{details:custom}', $palette->toString());
+        $this->assertSame($boxes, $palette->getBoxes());
+        $this->assertSame(['title', 'alias'], $palette->getFieldTree()->toArray());
+    }
+
+    public function testBoxesReflectChangesMadeByTheManipulator(): void
+    {
+        $palette = new Palette('{settings:hide},title,alias');
+
+        PaletteManipulator::create()
+            ->removeField('title')
+            ->addLegend('details', 'settings')
+            ->addField('description', 'details', Palette::POSITION_APPEND)
+            ->applyToString($palette)
+        ;
+
+        $this->assertSame(
+            [
+                ['key' => 'settings', 'class' => 'hide', 'fields' => ['alias']],
+                ['key' => 'details', 'class' => '', 'fields' => ['description']],
+            ],
+            $palette->getBoxes(),
+        );
+    }
+
+    public function testRemovingAMissingFieldPreservesDeclaredBoxes(): void
+    {
+        $palette = new Palette('{settings:collapsed},title;{details},alias');
+        $boxes = $palette->getBoxes();
+
+        $palette->removeField('missing');
+        $this->assertSame($boxes, $palette->getBoxes());
+
+        $palette->removeField('title', 'details');
+        $this->assertSame($boxes, $palette->getBoxes());
+    }
+
+    public function testNoOpFallbackPreservesDeclaredBoxes(): void
+    {
+        $palette = new Palette('{settings:collapsed},title');
+        $boxes = $palette->getBoxes();
+
+        $palette->addField('detail', 'missing', fallback: static fn () => null);
+
+        $this->assertSame($boxes, $palette->getBoxes());
+    }
+
+    public function testMutationsPreserveRepeatedLegends(): void
+    {
+        $definition = '{settings:hide},shared,title,tail;other;{settings},alias,shared;{settings},detail';
+
+        $palette = new Palette($definition);
+        $boxes = $palette->getBoxes();
+
+        $palette->removeField('missing');
+
+        $this->assertSame($boxes, $palette->getBoxes());
+        $this->assertSame($definition, $palette->toString());
+        $this->assertTrue($palette->hasField('title', 'settings'));
+        $this->assertSame('settings', $palette->getLegendForField('alias'));
+        $this->assertSame(0, $palette->getLegendForField('other'));
+
+        $palette->removeField('shared', 'settings');
+        $palette->addField('first', 'title');
+        $palette->addField('second', 'alias');
+        $palette->addField('last', 'settings', Palette::POSITION_APPEND);
+        $palette->addLegend('extra', 'settings', Palette::POSITION_BEFORE);
+        $palette->addField('added', 'extra', Palette::POSITION_APPEND);
+
+        $this->assertSame('{settings:hide},title,first,tail;other;{settings},alias,second;{extra},added;{settings},detail,last', $palette->toString());
+        $this->assertSame(['title', 'first', 'tail', 'other', 'alias', 'second', 'added', 'detail', 'last'], $palette->getFieldTree()->toArray());
+    }
+
+    public function testFallbackCanAddressTheLastRepeatedLegendByName(): void
+    {
+        $palette = new Palette('{settings:hide},title;other;{settings},alias');
+
+        $palette->addField(
+            'extra',
+            'missing',
+            fallback: static function (array &$config, array $action): void {
+                $config['settings']['fields'][] = $action['fields'][0];
+            },
+        );
+
+        $this->assertSame('{settings:hide},title;other;{settings},alias,extra', $palette->toString());
+    }
+
+    public function testFieldTreePreservesNestedAndEmptySubpalettes(): void
+    {
+        $palette = new Palette('outer,[outer],inner,[inner],detail,[EOF],sibling,[EOF];{next},empty,[empty],[EOF],title');
+
+        $this->assertSame(
+            [
+                'outer',
+                'outer' => ['inner', 'inner' => ['detail'], 'sibling'],
+                'empty',
+                'empty' => [],
+                'title',
+            ],
+            $palette->getFieldTree()->toArray(),
+        );
     }
 
     public function testEmptyPaletteInitialization(): void

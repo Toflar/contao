@@ -15,7 +15,7 @@ namespace Contao\CoreBundle\Util;
 /**
  * @internal
  *
- * @implements \IteratorAggregate<string, mixed>
+ * @implements \IteratorAggregate<int|string, mixed>
  */
 final class ArrayTree implements \IteratorAggregate
 {
@@ -33,6 +33,11 @@ final class ArrayTree implements \IteratorAggregate
     public function addContentNode(mixed $content): void
     {
         $this->currentNode[] = $content;
+    }
+
+    public function prependContentNode(mixed $content): void
+    {
+        array_unshift($this->currentNode, $content);
     }
 
     public function enterChildNode(string|null $key = null): void
@@ -73,6 +78,44 @@ final class ArrayTree implements \IteratorAggregate
         return $subTree;
     }
 
+    /**
+     * Return a new tree containing matching leaves, preserving branch paths and keys.
+     *
+     * @param callable(mixed $value, list<int|string> $branchPath): bool $predicate
+     */
+    public function filter(callable $predicate): self
+    {
+        return self::fromNodes($this->filterNodes($this->rootNode, [], $predicate));
+    }
+
+    /**
+     * Return the first branch whose key matches, in depth-first order.
+     *
+     * @param callable(int|string $key): bool $predicate
+     */
+    public function findBranch(callable $predicate): self|null
+    {
+        foreach ($this->rootNode as $key => $node) {
+            if (!\is_array($node)) {
+                continue;
+            }
+
+            $branch = self::fromNodes($node);
+
+            if ($predicate($key)) {
+                return $branch;
+            }
+
+            $match = $branch->findBranch($predicate);
+
+            if ($match) {
+                return $match;
+            }
+        }
+
+        return null;
+    }
+
     public function toArray(): array
     {
         return $this->rootNode;
@@ -81,5 +124,28 @@ final class ArrayTree implements \IteratorAggregate
     public function getIterator(): \Traversable
     {
         return new \ArrayIterator($this->rootNode);
+    }
+
+    private static function fromNodes(array $nodes): self
+    {
+        $tree = new self();
+        $tree->rootNode = $nodes;
+
+        return $tree;
+    }
+
+    private function filterNodes(array $nodes, array $branchPath, callable $predicate): array
+    {
+        $filtered = [];
+
+        foreach ($nodes as $key => $value) {
+            if (\is_array($value)) {
+                $filtered[$key] = $this->filterNodes($value, [...$branchPath, $key], $predicate);
+            } elseif ($predicate($value, $branchPath)) {
+                $filtered[$key] = $value;
+            }
+        }
+
+        return $filtered;
     }
 }

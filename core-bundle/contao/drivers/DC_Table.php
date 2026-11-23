@@ -2508,7 +2508,7 @@ class DC_Table extends DataContainer implements ListableDataContainerInterface, 
 		}
 
 		$db = Database::getInstance();
-		$security = System::getContainer()->get('security.helper');
+		$paletteBuilder = System::getContainer()->get('contao.data_container.palette_builder');
 
 		$this->configurePidAndSortingFields();
 
@@ -2535,38 +2535,18 @@ class DC_Table extends DataContainer implements ListableDataContainerInterface, 
 			{
 				$blnNoReload = false;
 
-				static::preloadCurrentRecords($ids, $this->strTable);
-
 				// Walk through each record
 				$parameters['boxes'] = array();
 
-				foreach ($ids as $id)
+				foreach ($this->getEditAllRecords($ids) as $id => $currentRecord)
 				{
-					try
-					{
-						$currentRecord = $this->getCurrentRecord($id);
-
-						if (null === $currentRecord)
-						{
-							continue;
-						}
-
-						$this->denyAccessUnlessGranted(ContaoCorePermissions::DC_PREFIX . $this->strTable, new UpdateAction($this->strTable, $currentRecord));
-					}
-					catch (AccessDeniedException)
-					{
-						continue;
-					}
-
-					$this->intId = $id;
 					$this->procedure = array('id=?');
 					$this->values = array($this->intId);
 					$this->arrSubmit = array();
 					$this->blnCreateNewVersion = false;
 					$this->strPalette = $this->getPalette();
 
-					$boxes = System::getContainer()->get('contao.data_container.palette_builder')->getBoxes($this->strPalette, $this->strTable, true);
-					$paletteFields = array_merge(...array_column($boxes, 'fields'));
+					$fieldTree = $paletteBuilder->getFieldTreeForFields($this->strPalette, $this->strTable, $fields);
 
 					// Reset the "noReload" state but remember it for the final handling
 					$blnNoReload = $blnNoReload || $this->noReload;
@@ -2575,102 +2555,18 @@ class DC_Table extends DataContainer implements ListableDataContainerInterface, 
 					$objVersions = new Versions($this->strTable, $this->intId);
 					$objVersions->initialize();
 
-					// Begin current row
-					$thisId = '';
-
-					// Store the active record (backwards compatibility)
-					$this->objActiveRecord = (object) $currentRecord;
-
-					// Generate the box's tree of widget groups. When edit() was called in
-					// AJAX mode, we return early and only render the matching subtree.
-					$widgetGroupTree = new ArrayTree();
-					$ajaxWidgetGroupTree = null;
-
-					foreach ($paletteFields as $v)
+					// In AJAX mode, render only the requested subpalette
+					if ($ajaxId && Environment::get('isAjaxRequest'))
 					{
-						if ($v == '[EOF]')
-						{
-							if ($ajaxWidgetGroupTree && $ajaxId == $thisId)
-							{
-								return $this->render('edit/ajax', array(
-									'version_number' => $objVersions->getLatestVersion(),
-									'widget_groups_tree' => $ajaxWidgetGroupTree,
-								));
-							}
+						$subpalette = $fieldTree->findBranch(static fn ($selector) => $ajaxId === 'sub_' . $selector . '_' . $id);
 
-							$widgetGroupTree->up();
-
-							continue;
-						}
-
-						if (preg_match('/^\[.*]$/', $v))
-						{
-							$thisId = 'sub_' . substr($v, 1, -1) . '_' . $id;
-
-							$widgetGroupTree->enterChildNode($thisId);
-
-							if ($ajaxId == $thisId && Environment::get('isAjaxRequest'))
-							{
-								// We only need to output the current subtree in AJAX mode, so we store a reference here
-								$ajaxWidgetGroupTree = $widgetGroupTree->current();
-							}
-
-							continue;
-						}
-
-						if (!\in_array($v, $fields))
-						{
-							continue;
-						}
-
-						$this->strField = $v;
-						$this->strInputName = $v . '_' . $this->intId;
-
-						// Set the default value and try to load the current value from DB (see #5252)
-						if (\array_key_exists('default', $GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField] ?? array()))
-						{
-							$default = $GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['default'];
-
-							if ($default instanceof \Closure)
-							{
-								$default = $default($this);
-							}
-
-							$this->varValue = \is_array($default) ? serialize($default) : $default;
-						}
-
-						if (($currentRecord[$v] ?? null) !== false)
-						{
-							$this->varValue = $currentRecord[$v] ?? null;
-						}
-
-						// Convert CSV fields (see #2890)
-						if (($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['eval']['multiple'] ?? null) && isset($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['eval']['csv']))
-						{
-							$this->varValue = StringUtil::trimsplit($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['eval']['csv'], $this->varValue);
-						}
-
-						// Call load_callback
-						if (\is_array($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['load_callback'] ?? null))
-						{
-							foreach ($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['load_callback'] as $callback)
-							{
-								if (\is_array($callback))
-								{
-									$this->varValue = System::importStatic($callback[0])->{$callback[1]}($this->varValue, $this);
-								}
-								elseif (\is_callable($callback))
-								{
-									$this->varValue = $callback($this->varValue, $this);
-								}
-							}
-						}
-
-						// Re-set the current value
-						$this->objActiveRecord->{$this->strField} = $this->varValue;
-
-						$widgetGroupTree->addContentNode($this->row());
+						return $this->render('edit/ajax', array(
+							'version_number' => $objVersions->getLatestVersion(),
+							'widget_groups_tree' => $this->getEditAllWidgetGroups($subpalette ?? array(), $currentRecord),
+						));
 					}
+
+					$widgetGroupTree = $this->getEditAllWidgetGroups($fieldTree, $currentRecord);
 
 					// Save record
 					try
@@ -2733,38 +2629,132 @@ class DC_Table extends DataContainer implements ListableDataContainerInterface, 
 		}
 
 		// Step 1: Show a form to select the fields of the current table
-		$fields = array_keys($GLOBALS['TL_DCA'][$this->strTable]['fields'] ?? array());
-
-		// Add meta fields if the current user is an administrator
-		if ($security->isGranted('ROLE_ADMIN'))
-		{
-			if ($db->fieldExists('sorting', $this->strTable) && !\in_array('sorting', $fields))
-			{
-				array_unshift($fields, 'sorting');
-			}
-
-			if ($db->fieldExists('pid', $this->strTable) && !\in_array('pid', $fields))
-			{
-				array_unshift($fields, 'pid');
-			}
-		}
+		$fields = $paletteBuilder->getTopLevelFieldNames($this->getEditAllPalettes($ids), $this->strTable);
 
 		// Show all non-excluded fields
 		$parameters['fields'] = array();
 
 		foreach ($fields as $field)
 		{
-			if ((!DataContainer::isFieldExcluded($this->strTable, $field) || $security->isGranted(ContaoCorePermissions::USER_CAN_EDIT_FIELD_OF_TABLE, $this->strTable . '::' . $field)) && !($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field]['eval']['doNotShow'] ?? null) && (isset($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field]['inputType']) || \is_array($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field]['input_field_callback'] ?? null) || \is_callable($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field]['input_field_callback'] ?? null)))
-			{
-				$label = ($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field]['label'][0] ?? (\is_array($GLOBALS['TL_LANG']['MSC'][$field] ?? null) ? $GLOBALS['TL_LANG']['MSC'][$field][0] : ($GLOBALS['TL_LANG']['MSC'][$field] ?? null)) ?? $field);
-				$parameters['fields'][$field] = $label;
-			}
+			$label = ($GLOBALS['TL_DCA'][$this->strTable]['fields'][$field]['label'][0] ?? (\is_array($GLOBALS['TL_LANG']['MSC'][$field] ?? null) ? $GLOBALS['TL_LANG']['MSC'][$field][0] : ($GLOBALS['TL_LANG']['MSC'][$field] ?? null)) ?? $field);
+			$parameters['fields'][$field] = $label;
 		}
 
 		$parameters['error_no_fields'] = Input::isPost() && !Input::post('all_fields');
 		$parameters['show_help'] = !$parameters['error_no_fields'] && Config::get('showHelp') && isset($GLOBALS['TL_LANG']['MSC']['all_fields'][1]);
 
 		return $this->render('edit/select_fields', $parameters);
+	}
+
+	private function getEditAllWidgetGroups(iterable $fieldTree, array $currentRecord): array
+	{
+		$groups = array();
+
+		foreach ($fieldTree as $selector => $field)
+		{
+			if (\is_array($field))
+			{
+				$groups['sub_' . $selector . '_' . $this->intId] = $this->getEditAllWidgetGroups($field, $currentRecord);
+			}
+			else
+			{
+				$groups[] = $this->getEditAllWidget($field, $currentRecord);
+			}
+		}
+
+		return $groups;
+	}
+
+	private function getEditAllWidget(string $field, array $currentRecord)
+	{
+		$this->strField = $field;
+		$this->strInputName = $field . '_' . $this->intId;
+
+		// Set the default value and try to load the current value from DB (see #5252)
+		if (\array_key_exists('default', $GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField] ?? array()))
+		{
+			$default = $GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['default'];
+
+			if ($default instanceof \Closure)
+			{
+				$default = $default($this);
+			}
+
+			$this->varValue = \is_array($default) ? serialize($default) : $default;
+		}
+
+		if (($currentRecord[$field] ?? null) !== false)
+		{
+			$this->varValue = $currentRecord[$field] ?? null;
+		}
+
+		// Convert CSV fields (see #2890)
+		if (($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['eval']['multiple'] ?? null) && isset($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['eval']['csv']))
+		{
+			$this->varValue = StringUtil::trimsplit($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['eval']['csv'], $this->varValue);
+		}
+
+		// Call load_callback
+		if (\is_array($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['load_callback'] ?? null))
+		{
+			foreach ($GLOBALS['TL_DCA'][$this->strTable]['fields'][$this->strField]['load_callback'] as $callback)
+			{
+				if (\is_array($callback))
+				{
+					$this->varValue = System::importStatic($callback[0])->{$callback[1]}($this->varValue, $this);
+				}
+				elseif (\is_callable($callback))
+				{
+					$this->varValue = $callback($this->varValue, $this);
+				}
+			}
+		}
+
+		// Re-set the current value
+		$this->objActiveRecord->{$this->strField} = $this->varValue;
+
+		return $this->row();
+	}
+
+	private function getEditAllPalettes(array $ids): \Generator
+	{
+		$picker = clone $this;
+
+		foreach ($picker->getEditAllRecords($ids) as $record)
+		{
+			yield $picker->getPalette();
+		}
+	}
+
+	private function getEditAllRecords(array $ids): \Generator
+	{
+		static::preloadCurrentRecords($ids, $this->strTable);
+
+		foreach ($ids as $id)
+		{
+			try
+			{
+				$record = $this->getCurrentRecord($id);
+
+				if (null === $record)
+				{
+					continue;
+				}
+
+				$this->denyAccessUnlessGranted(ContaoCorePermissions::DC_PREFIX . $this->strTable, new UpdateAction($this->strTable, $record));
+			}
+			catch (AccessDeniedException)
+			{
+				continue;
+			}
+
+			$this->intId = $id;
+
+			// Store the active record (backwards compatibility)
+			$this->objActiveRecord = (object) $record;
+
+			yield $id => $record;
+		}
 	}
 
 	/**

@@ -118,6 +118,60 @@ class ArrayTreeTest extends TestCase
         $this->assertSame(['foo' => [1, 2]], $tree->toArray());
     }
 
+    public function testFilterReceivesEachLeafAndItsBranchPath(): void
+    {
+        $tree = new ArrayTree();
+        $tree->addContentNode('title');
+        $tree->enterChildNode('outer');
+        $tree->addContentNode('title');
+        $tree->enterChildNode();
+        $tree->addContentNode('title');
+        $tree->up();
+        $tree->enterChildNode('empty');
+        $tree->up();
+        $tree->up();
+
+        $paths = [];
+
+        $filtered = $tree->filter(
+            static function (string $value, array $path) use (&$paths): bool {
+                $paths[] = $path;
+
+                return 'title' === $value && ['outer'] !== $path;
+            },
+        );
+
+        $this->assertSame([[], ['outer'], ['outer', 1]], $paths);
+        $this->assertSame(['title', 'outer' => [1 => ['title'], 'empty' => []]], $filtered->toArray());
+
+        $filtered->enterChildNode('outer');
+        $filtered->addContentNode('extra');
+
+        $this->assertSame(['title', 'outer' => ['title', ['title'], 'empty' => []]], $tree->toArray());
+    }
+
+    public function testFindsTheFirstMatchingBranchInTreeOrder(): void
+    {
+        $tree = new ArrayTree();
+        $tree->enterChildNode('outer');
+        $tree->enterChildNode('inner');
+        $tree->addContentNode('first');
+        $tree->up();
+        $tree->enterChildNode('empty');
+        $tree->up();
+        $tree->up();
+        $tree->enterChildNode('inner');
+        $tree->addContentNode('second');
+        $tree->up();
+        $tree->prependContentNode('leaf');
+
+        $this->assertSame(['leaf', 'outer' => ['inner' => ['first'], 'empty' => []], 'inner' => ['second']], $tree->toArray());
+
+        $this->assertSame(['first'], $tree->findBranch(static fn ($key) => 'inner' === $key)?->toArray());
+        $this->assertSame([], $tree->findBranch(static fn ($key) => 'empty' === $key)?->toArray());
+        $this->assertNull($tree->findBranch(static fn ($key) => 0 === $key));
+    }
+
     public function testThrowsExceptionIfTryingToExceedTheRootLevel(): void
     {
         $tree = new ArrayTree();

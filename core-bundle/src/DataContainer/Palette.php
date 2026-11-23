@@ -12,6 +12,7 @@ declare(strict_types=1);
 
 namespace Contao\CoreBundle\DataContainer;
 
+use Contao\CoreBundle\Util\ArrayTree;
 use Contao\StringUtil;
 
 class Palette implements \Stringable
@@ -25,18 +26,95 @@ class Palette implements \Stringable
     final public const POSITION_APPEND = 'append';
 
     /**
-     * @param array<string|int, array{fields: array<string>, hide: bool}> $palette
+     * The manipulation API addresses named legends by key and unnamed groups by number.
+     *
+     * @var array<string|int, array{fields: array<string>, hide: bool, legend?: string}>
      */
     private array $config;
 
+    /**
+     * Preserve the declared legend classes and positions until the palette is edited.
+     *
+     * @var list<array{key: string, class: string, fields: list<string>}>|null
+     */
+    private array|null $declaredBoxes = [];
+
     public function __construct(string $palette = '')
     {
-        $this->config = $this->explode($palette);
+        $groups = [];
+        $legendCount = 0;
+
+        foreach (StringUtil::trimsplit(';', trim($palette)) as $group) {
+            $fields = StringUtil::trimsplit(',', $group);
+            $this->declaredBoxes[] = $this->parseBox($fields);
+
+            if ([] === $fields) {
+                continue;
+            }
+
+            $hide = false;
+
+            if (preg_match('#{(.+?)(:collapsed|:hide)?}#', (string) $fields[0], $matches)) {
+                $legend = $matches[1];
+                $hide = isset($matches[2]);
+
+                array_shift($fields);
+            } else {
+                $legend = $legendCount++;
+            }
+
+            $groups[] = ['legend' => $legend, 'fields' => $fields, 'hide' => $hide];
+        }
+
+        // Make sure there is at least one legend
+        $this->config = [] === $groups ? [['fields' => [], 'hide' => false]] : $this->indexGroups($groups);
+    }
+
+    /**
+     * @return list<array{key: string, class: string, fields: list<string>}>
+     */
+    public function getBoxes(): array
+    {
+        if (null !== $this->declaredBoxes) {
+            return $this->declaredBoxes;
+        }
+
+        $boxes = [];
+
+        foreach ($this->config as $groupKey => $group) {
+            $legend = $group['legend'] ?? $groupKey;
+            [$key, $class] = \is_int($legend) ? ['', ''] : explode(':', $legend, 2) + ['', ''];
+            $boxes[] = ['key' => $key, 'class' => $group['hide'] ? 'hide' : $class, 'fields' => array_values($group['fields'])];
+        }
+
+        return $boxes;
     }
 
     public function __toString(): string
     {
         return $this->toString();
+    }
+
+    /**
+     * Subpalettes are branches keyed by selector, fields are leaves.
+     */
+    public function getFieldTree(): ArrayTree
+    {
+        $tree = new ArrayTree();
+
+        foreach ($this->getBoxes() as $box) {
+            foreach ($box['fields'] as $entry) {
+                if ('[EOF]' === $entry) {
+                    $tree->up();
+                } elseif (str_starts_with($entry, '[') && str_ends_with($entry, ']')) {
+                    $tree->enterChildNode(substr($entry, 1, -1));
+                } else {
+                    $tree->addContentNode($entry);
+                }
+            }
+        }
+
+        return $tree;
     }
 
     public function hasLegend(string $legend): bool
@@ -51,8 +129,8 @@ class Palette implements \Stringable
     {
         $parents = $parents ? (array) $parents : null;
 
-        foreach ($this->config as $legend => $legendConfig) {
-            if (null !== $parents && !\in_array($legend, $parents, true)) {
+        foreach ($this->config as $key => $legendConfig) {
+            if (null !== $parents && !\in_array($legendConfig['legend'] ?? $key, $parents, true)) {
                 continue;
             }
 
@@ -70,7 +148,9 @@ class Palette implements \Stringable
      */
     public function getLegendForField(string $name): int|string|null
     {
-        return array_find_key($this->config, static fn ($group) => \in_array($name, $group['fields'], true));
+        $key = $this->findGroupForField($this->config, $name);
+
+        return null === $key ? null : ($this->config[$key]['legend'] ?? $key);
     }
 
     /**
@@ -83,10 +163,11 @@ class Palette implements \Stringable
         $this->validatePosition($position);
 
         // Legend already exists, do nothing
-        if (\array_key_exists($name, $this->config)) {
+        if ($this->hasLegend($name)) {
             return $this;
         }
 
+        $this->declaredBoxes = null;
         $template = [$name => ['fields' => [], 'hide' => $hide]];
 
         if (self::POSITION_PREPEND === $position) {
@@ -107,8 +188,9 @@ class Palette implements \Stringable
                 $offset += (int) (self::POSITION_AFTER === $position);
 
                 // Necessary because array_splice() would remove the keys from the replacement array
-                $before = array_splice($this->config, 0, $offset);
-                $this->config = $before + $template + $this->config;
+                $before = \array_slice($this->config, 0, $offset, true);
+                $after = \array_slice($this->config, $offset, null, true);
+                $this->config = $before + $template + $after;
 
                 return $this;
             }
@@ -134,10 +216,20 @@ class Palette implements \Stringable
             throw new PalettePositionException('Fallback legend position can only be PREPEND or APPEND');
         }
 
-        if (self::POSITION_PREPEND === $position || self::POSITION_APPEND === $position) {
-            $this->addFieldsToLegend((array) $name, (array) $parent, $position, $fallback, $fallbackPosition, $skipLegends);
-        } else {
-            $this->addFieldsToField((array) $name, (array) $parent, $position, $fallback, $fallbackPosition, $skipLegends);
+        $declaredBoxes = $this->declaredBoxes;
+        $originalConfig = null !== $declaredBoxes ? $this->config : null;
+        $this->declaredBoxes = null;
+
+        try {
+            if (self::POSITION_PREPEND === $position || self::POSITION_APPEND === $position) {
+                $this->addFieldsToLegend((array) $name, (array) $parent, $position, $fallback, $fallbackPosition, $skipLegends);
+            } else {
+                $this->addFieldsToField((array) $name, (array) $parent, $position, $fallback, $fallbackPosition, $skipLegends);
+            }
+        } finally {
+            if ($originalConfig === $this->config) {
+                $this->declaredBoxes = $declaredBoxes;
+            }
         }
 
         return $this;
@@ -151,8 +243,13 @@ class Palette implements \Stringable
         $names = (array) $name;
 
         foreach ($this->config as $key => $group) {
-            if (null === $legend || $key === $legend) {
-                $this->config[$key]['fields'] = $this->filterFields($group['fields'], $names);
+            if (null === $legend || ($group['legend'] ?? $key) === $legend) {
+                $remaining = $this->filterFields($group['fields'], $names);
+
+                if ($remaining !== $group['fields']) {
+                    $this->config[$key]['fields'] = $remaining;
+                    $this->declaredBoxes = null;
+                }
             }
         }
 
@@ -163,7 +260,7 @@ class Palette implements \Stringable
     {
         $palette = '';
 
-        foreach ($this->config as $legend => $group) {
+        foreach ($this->config as $key => $group) {
             if (\count($group['fields']) < 1) {
                 continue;
             }
@@ -171,6 +268,8 @@ class Palette implements \Stringable
             if ('' !== $palette) {
                 $palette .= ';';
             }
+
+            $legend = $group['legend'] ?? $key;
 
             if (!\is_int($legend)) {
                 $palette .= \sprintf('{%s%s},', $legend, $group['hide'] ? ':hide' : '');
@@ -241,16 +340,21 @@ class Palette implements \Stringable
         return false;
     }
 
+    private function findGroupForField(array $config, string $field): int|string|null
+    {
+        return array_find_key($config, static fn ($group) => \in_array($field, $group['fields'], true));
+    }
+
     private function addFieldsToField(array $fields, array $parents, string $position, \Closure|array|string|null $fallback, string $fallbackPosition, bool $skipLegends): void
     {
         $offset = (int) (self::POSITION_AFTER === $position);
 
         foreach ($parents as $parent) {
-            $legend = $this->getLegendForField($parent);
+            $key = $this->findGroupForField($this->config, $parent);
 
-            if (null !== $legend) {
-                $offset += array_search($parent, $this->config[$legend]['fields'], true);
-                array_splice($this->config[$legend]['fields'], $offset, 0, $fields);
+            if (null !== $key) {
+                $offset += array_search($parent, array_values($this->config[$key]['fields']), true);
+                array_splice($this->config[$key]['fields'], $offset, 0, $fields);
 
                 return;
             }
@@ -287,43 +391,46 @@ class Palette implements \Stringable
     }
 
     /**
-     * Converts a palette string to a configuration array.
-     *
-     * @return array<string|int, array{fields: array<string>, hide: bool}>
+     * @return array{key: string, class: string, fields: list<string>}
      */
-    private function explode(string $palette): array
+    private function parseBox(array $entries): array
     {
-        if ('' === $palette) {
-            return [['fields' => [], 'hide' => false]];
-        }
+        $key = $class = '';
+        $fields = [];
 
-        $legendCount = 0;
-        $config = [];
-        $groups = StringUtil::trimsplit(';', $palette);
-
-        foreach ($groups as $group) {
-            if ('' === $group) {
-                continue;
-            }
-
-            $hide = false;
-            $fields = StringUtil::trimsplit(',', $group);
-
-            if (preg_match('#{(.+?)(:collapsed|:hide)?}#', (string) $fields[0], $matches)) {
-                $legend = $matches[1];
-                $hide = isset($matches[2]);
-
-                array_shift($fields);
+        foreach ($entries as $entry) {
+            if (preg_match('/^{.*}$/', $entry)) {
+                [$key, $class] = explode(':', substr($entry, 1, -1), 2) + ['', ''];
             } else {
-                $legend = $legendCount++;
+                $fields[] = $entry;
             }
-
-            $config[$legend] = ['fields' => $fields, 'hide' => $hide];
         }
 
-        // Make sure there is at least one legend
-        if ([] === $config) {
-            $config = [['fields' => [], 'hide' => false]];
+        return ['key' => $key, 'class' => $class, 'fields' => $fields];
+    }
+
+    private function indexGroups(array $groups): array
+    {
+        $lastOccurrence = array_flip(array_column($groups, 'legend'));
+        $config = [];
+        $duplicateKey = -1;
+
+        foreach ($groups as $index => $group) {
+            $legend = $group['legend'];
+
+            // Fallback callbacks address the last box by name. Give earlier boxes their own
+            // keys while preserving the indices of unnamed groups
+            if ($lastOccurrence[$legend] !== $index) {
+                while (isset($lastOccurrence[$duplicateKey])) {
+                    --$duplicateKey;
+                }
+
+                $config[$duplicateKey--] = $group;
+            } else {
+                unset($group['legend']);
+
+                $config[$legend] = $group;
+            }
         }
 
         return $config;
