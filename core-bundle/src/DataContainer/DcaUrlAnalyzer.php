@@ -86,6 +86,15 @@ class DcaUrlAnalyzer
             return null;
         }
 
+        // File operations use the current path, even if the file has been renamed (see #671)
+        if ('tl_files' === $table) {
+            $id = $this->getCurrentRecord($id, $table)['path'] ?? null;
+
+            if (null === $id) {
+                return null;
+            }
+        }
+
         $query = [
             'do' => $do,
             'id' => $id,

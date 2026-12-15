@@ -17,6 +17,7 @@ use Contao\Controller;
 use Contao\CoreBundle\Cache\CacheTagManager;
 use Contao\CoreBundle\Controller\ContentElement\ChangePasswordController;
 use Contao\CoreBundle\Framework\ContaoFramework;
+use Contao\CoreBundle\Model\ModelManager;
 use Contao\CoreBundle\Routing\ContentUrlGenerator;
 use Contao\CoreBundle\Twig\FragmentTemplate;
 use Contao\FrontendUser;
@@ -24,7 +25,6 @@ use Contao\MemberModel;
 use Contao\OptInModel;
 use Contao\PageModel;
 use Contao\System;
-use Contao\Versions;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\MockObject\Stub;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
@@ -35,7 +35,6 @@ use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpFoundation\Session\SessionInterface;
 use Symfony\Component\PasswordHasher\Hasher\PasswordHasherFactoryInterface;
 use Symfony\Component\PasswordHasher\PasswordHasherInterface;
-use Symfony\Component\Routing\RouterInterface;
 use Symfony\Component\Security\Core\Authentication\Token\PreAuthenticatedToken;
 use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
 use Symfony\Component\Security\Core\User\UserInterface;
@@ -59,7 +58,7 @@ class ChangePasswordControllerTest extends ContentElementTestCase
             $this->createStub(PasswordHasherFactoryInterface::class),
             $this->createStub(ContentUrlGenerator::class),
             $this->createStub(EventDispatcherInterface::class),
-            $this->createStub(RouterInterface::class),
+            $this->createStub(ModelManager::class),
         );
 
         $controller->setContainer($container);
@@ -83,7 +82,7 @@ class ChangePasswordControllerTest extends ContentElementTestCase
             $this->createStub(PasswordHasherFactoryInterface::class),
             $this->createStub(ContentUrlGenerator::class),
             $this->createStub(EventDispatcherInterface::class),
-            $this->createStub(RouterInterface::class),
+            $this->createStub(ModelManager::class),
         );
 
         $controller->setContainer($container);
@@ -106,11 +105,11 @@ class ChangePasswordControllerTest extends ContentElementTestCase
         );
 
         $controller = new ChangePasswordController(
-            $this->mockFrameworkWithTemplate($member, null, null, null, true),
+            $this->mockFrameworkWithTemplate($member, hasCallback: true),
             $this->createStub(PasswordHasherFactoryInterface::class),
             $this->createStub(ContentUrlGenerator::class),
             $this->createStub(EventDispatcherInterface::class),
-            $this->createStub(RouterInterface::class),
+            $this->createStub(ModelManager::class),
         );
 
         $controller->setContainer($container);
@@ -142,7 +141,7 @@ class ChangePasswordControllerTest extends ContentElementTestCase
             $this->createStub(PasswordHasherFactoryInterface::class),
             $this->createStub(ContentUrlGenerator::class),
             $this->createStub(EventDispatcherInterface::class),
-            $this->createStub(RouterInterface::class),
+            $this->createStub(ModelManager::class),
         );
 
         $controller->setContainer($container);
@@ -174,22 +173,11 @@ class ChangePasswordControllerTest extends ContentElementTestCase
             ->method('dispatch')
         ;
 
-        $versions = $this->createMock(Versions::class);
-        $versions
+        $manager = $this->createMock(ModelManager::class);
+        $manager
             ->expects($this->once())
-            ->method('setUsername')
-        ;
-        $versions
-            ->expects($this->once())
-            ->method('setEditUrl')
-        ;
-        $versions
-            ->expects($this->once())
-            ->method('initialize')
-        ;
-        $versions
-            ->expects($this->once())
-            ->method('create')
+            ->method('save')
+            ->with($member)
         ;
 
         $passwordHasher = $this->createMock(PasswordHasherInterface::class);
@@ -213,11 +201,11 @@ class ChangePasswordControllerTest extends ContentElementTestCase
         ;
 
         $controller = new ChangePasswordController(
-            $this->mockFrameworkWithTemplate($member, $this->createStub(PageModel::class), $optIn, $versions),
+            $this->mockFrameworkWithTemplate($member, $this->createStub(PageModel::class), $optIn),
             $passwordHasherFactory,
             $contentUrlGenerator,
             $eventDispatcher,
-            $this->createStub(RouterInterface::class),
+            $manager,
         );
 
         $controller->setContainer($container);
@@ -230,14 +218,12 @@ class ChangePasswordControllerTest extends ContentElementTestCase
 
         $request->setSession($this->createStub(SessionInterface::class));
 
-        $GLOBALS['TL_DCA']['tl_member']['config']['enableVersioning'] = true;
-
         $response = $controller($request, $model, 'main');
 
         $this->assertSame(Response::HTTP_FOUND, $response->getStatusCode());
     }
 
-    private function mockFrameworkWithTemplate(MemberModel|null $member = null, PageModel|null $page = null, OptInModel|null $optIn = null, Versions|null $versions = null, bool $hasCallback = false): ContaoFramework|MockObject|Stub
+    private function mockFrameworkWithTemplate(MemberModel|null $member = null, PageModel|null $page = null, OptInModel|null $optIn = null, bool $hasCallback = false): ContaoFramework|MockObject|Stub
     {
         $template = new FragmentTemplate('change_password', static fn () => new Response());
 
@@ -292,7 +278,7 @@ class ChangePasswordControllerTest extends ContentElementTestCase
         ]);
         $framework
             ->method('createInstance')
-            ->willReturn($versions ?: $template)
+            ->willReturn($template)
         ;
 
         return $framework;

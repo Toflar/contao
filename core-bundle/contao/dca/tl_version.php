@@ -70,6 +70,7 @@ $GLOBALS['TL_DCA']['tl_version'] = array
 		(
 			'sql'                     => array('type' => 'string', 'length' => 255, 'default' => '')
 		),
+		// @deprecated Deprecated in Contao 6.1, to be removed in Contao 7
 		'editUrl' => array
 		(
 			'sql'                     => array('type' => 'text', 'length' => AbstractMySQLPlatform::LENGTH_LIMIT_TEXT, 'notnull' => false)

@@ -2338,9 +2338,7 @@ class DC_Folder extends DataContainer implements ListableDataContainerInterface,
 				if ($this->blnIsDbAssisted && $objMeta !== null)
 				{
 					$objMeta->hash = $objFile->hash;
-					$objMeta->save();
-
-					$objVersions->create();
+					System::getContainer()->get('contao.model.manager')->save($objMeta);
 				}
 
 				// Purge the script cache (see #7005)
@@ -2678,16 +2676,17 @@ class DC_Folder extends DataContainer implements ListableDataContainerInterface,
 					);
 
 					$dbafsManager->setExtraMetadata($path, $metadata);
+
+					// Metadata is written directly without saving the model
+					if (!isset($arrData['eval']['versionize']) || $arrData['eval']['versionize'] !== false)
+					{
+						$this->blnCreateNewVersion = true;
+					}
 				}
 				else
 				{
 					$this->objActiveRecord->{$this->strField} = $varValue;
-					$this->objActiveRecord->save();
-				}
-
-				if (!isset($arrData['eval']['versionize']) || $arrData['eval']['versionize'] !== false)
-				{
-					$this->blnCreateNewVersion = true;
+					System::getContainer()->get('contao.model.manager')->save($this->objActiveRecord);
 				}
 
 				$this->varValue = StringUtil::deserialize($varValue);

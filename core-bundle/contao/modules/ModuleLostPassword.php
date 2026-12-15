@@ -207,12 +207,6 @@ class ModuleLostPassword extends Module
 			return;
 		}
 
-		// Initialize the versioning (see #8301)
-		$objVersions = new Versions('tl_member', $objMember->id);
-		$objVersions->setUsername($objMember->username);
-		$objVersions->setEditUrl(System::getContainer()->get('router')->generate('contao_backend', array('do'=>'member', 'act'=>'edit', 'id'=>$objMember->id)));
-		$objVersions->initialize();
-
 		// Define the form field
 		$arrField = $GLOBALS['TL_DCA']['tl_member']['fields']['password'];
 
@@ -242,7 +236,7 @@ class ModuleLostPassword extends Module
 
 				$objMember->tstamp = time();
 				$objMember->password = $objWidget->value;
-				$objMember->save();
+				System::getContainer()->get('contao.model.manager')->save($objMember);
 
 				// Delete unconfirmed "change password" tokens
 				$models = OptInModel::findUnconfirmedByRelatedTableAndId('tl_member', $objMember->id);
@@ -253,12 +247,6 @@ class ModuleLostPassword extends Module
 				}
 
 				$optInToken->confirm();
-
-				// Create a new version
-				if ($GLOBALS['TL_DCA']['tl_member']['config']['enableVersioning'] ?? null)
-				{
-					$objVersions->create();
-				}
 
 				// HOOK: set new password callback
 				if (isset($GLOBALS['TL_HOOKS']['setNewPassword']) && \is_array($GLOBALS['TL_HOOKS']['setNewPassword']))

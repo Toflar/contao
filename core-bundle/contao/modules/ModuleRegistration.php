@@ -371,7 +371,7 @@ class ModuleRegistration extends Module
 		// Create the user
 		$objNewUser = new MemberModel();
 		$objNewUser->setRow($arrData);
-		$objNewUser->save();
+		System::getContainer()->get('contao.model.manager')->save($objNewUser);
 
 		// Store the new ID (see https://github.com/contao/contao/pull/196#discussion_r243555399)
 		$arrData['id'] = $objNewUser->id;
@@ -405,7 +405,7 @@ class ModuleRegistration extends Module
 				// Save the folder ID
 				$objNewUser->assignDir = 1;
 				$objNewUser->homeDir = $objUserDir->uuid;
-				$objNewUser->save();
+				System::getContainer()->get('contao.model.manager')->save($objNewUser);
 			}
 		}
 
@@ -417,12 +417,6 @@ class ModuleRegistration extends Module
 				System::importStatic($callback[0])->{$callback[1]}($objNewUser->id, $arrData, $this);
 			}
 		}
-
-		// Create the initial version (see #7816)
-		$objVersions = new Versions('tl_member', $objNewUser->id);
-		$objVersions->setUsername($objNewUser->username);
-		$objVersions->setEditUrl(System::getContainer()->get('router')->generate('contao_backend', array('do'=>'member', 'act'=>'edit', 'id'=>$objNewUser->id)));
-		$objVersions->initialize();
 
 		// Inform admin if no activation link is sent
 		if (!$this->reg_activate)

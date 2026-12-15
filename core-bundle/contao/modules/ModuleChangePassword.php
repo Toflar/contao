@@ -115,12 +115,6 @@ class ModuleChangePassword extends Module
 		$session = System::getContainer()->get('request_stack')->getSession();
 		$flashBag = $session->getFlashBag();
 
-		// Initialize the versioning (see #8301)
-		$objVersions = new Versions($strTable, $objMember->id);
-		$objVersions->setUsername($objMember->username);
-		$objVersions->setEditUrl(System::getContainer()->get('router')->generate('contao_backend', array('do'=>'member', 'act'=>'edit', 'id'=>$objMember->id)));
-		$objVersions->initialize();
-
 		/** @var FormPassword $objNewPassword */
 		$objNewPassword = null;
 
@@ -180,7 +174,7 @@ class ModuleChangePassword extends Module
 		{
 			$objMember->tstamp = time();
 			$objMember->password = $objNewPassword->value;
-			$objMember->save();
+			System::getContainer()->get('contao.model.manager')->save($objMember);
 
 			// Delete unconfirmed "change password" tokens
 			$models = OptInModel::findUnconfirmedByRelatedTableAndId('tl_member', $objMember->id);
@@ -188,12 +182,6 @@ class ModuleChangePassword extends Module
 			foreach ($models ?? array() as $model)
 			{
 				$model->delete();
-			}
-
-			// Create a new version
-			if ($GLOBALS['TL_DCA'][$strTable]['config']['enableVersioning'] ?? null)
-			{
-				$objVersions->create();
 			}
 
 			// HOOK: set new password callback

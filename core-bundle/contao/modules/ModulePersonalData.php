@@ -131,12 +131,6 @@ class ModulePersonalData extends Module
 		$session = System::getContainer()->get('request_stack')->getSession();
 		$flashBag = $session->getFlashBag();
 
-		// Initialize the versioning (see #7415)
-		$objVersions = new Versions($strTable, $objMember->id);
-		$objVersions->setUsername($objMember->username);
-		$objVersions->setEditUrl(System::getContainer()->get('router')->generate('contao_backend', array('do'=>'member', 'act'=>'edit', 'id'=>$objMember->id)));
-		$objVersions->initialize();
-
 		$arrSubmitted = array();
 		$arrFiles = array();
 		$migrateSession = false;
@@ -353,7 +347,7 @@ class ModulePersonalData extends Module
 		if ($blnModified && !$doNotSubmit)
 		{
 			$objMember->tstamp = time();
-			$objMember->save();
+			System::getContainer()->get('contao.model.manager')->save($objMember);
 
 			// Generate a new session ID
 			if ($migrateSession)
@@ -390,12 +384,6 @@ class ModulePersonalData extends Module
 						$callback($user, $this);
 					}
 				}
-			}
-
-			// Create a new version
-			if ($blnModified && ($GLOBALS['TL_DCA'][$strTable]['config']['enableVersioning'] ?? null))
-			{
-				$objVersions->create();
 			}
 
 			// Check whether there is a jumpTo page

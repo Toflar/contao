@@ -18,6 +18,7 @@ use Contao\CoreBundle\DependencyInjection\Attribute\AsContentElement;
 use Contao\CoreBundle\Event\NewPasswordEvent;
 use Contao\CoreBundle\Form\Type\ChangePasswordType;
 use Contao\CoreBundle\Framework\ContaoFramework;
+use Contao\CoreBundle\Model\ModelManager;
 use Contao\CoreBundle\Routing\ContentUrlGenerator;
 use Contao\CoreBundle\Twig\FragmentTemplate;
 use Contao\FrontendUser;
@@ -25,12 +26,10 @@ use Contao\MemberModel;
 use Contao\OptInModel;
 use Contao\PageModel;
 use Contao\System;
-use Contao\Versions;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\PasswordHasher\Hasher\PasswordHasherFactoryInterface;
-use Symfony\Component\Routing\RouterInterface;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 #[AsContentElement(category: 'user')]
@@ -41,7 +40,7 @@ class ChangePasswordController extends AbstractContentElementController
         private readonly PasswordHasherFactoryInterface $passwordHasherFactory,
         private readonly ContentUrlGenerator $contentUrlGenerator,
         private readonly EventDispatcherInterface $eventDispatcher,
-        private readonly RouterInterface $router,
+        private readonly ModelManager $modelManager,
     ) {
     }
 
@@ -68,27 +67,19 @@ class ChangePasswordController extends AbstractContentElementController
         $form->handleRequest($request);
 
         if ($form->isSubmitted() && $form->isValid()) {
-            $versions = $this->framework->createInstance(Versions::class, ['tl_member', $member->id]);
-            $versions->setUsername($member->username);
-            $versions->setEditUrl($this->router->generate('contao_backend', ['do' => 'member', 'act' => 'edit', 'id' => $member->id]));
-            $versions->initialize();
-
             $passwordHasher = $this->passwordHasherFactory->getPasswordHasher(FrontendUser::class);
             $hashedPassword = $passwordHasher->hash($form->get('newpassword')->getData());
 
             $member->tstamp = time();
             $member->password = $hashedPassword;
-            $member->save();
+
+            $this->modelManager->save($member);
 
             // Delete unconfirmed "change password" tokens
             $tokens = $this->framework->getAdapter(OptInModel::class)->findUnconfirmedByRelatedTableAndId('tl_member', $member->id);
 
             foreach ($tokens ?? [] as $token) {
                 $token->delete();
-            }
-
-            if ($GLOBALS['TL_DCA']['tl_member']['config']['enableVersioning'] ?? null) {
-                $versions->create();
             }
 
             $this->eventDispatcher->dispatch(new NewPasswordEvent($member, $form->get('newpassword')->getData(), $hashedPassword, $model));

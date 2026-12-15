@@ -10,14 +10,17 @@
 
 namespace Contao;
 
+use Contao\CoreBundle\DataContainer\DataContainerOperationsBuilder;
 use Contao\CoreBundle\Doctrine\DBAL\Types\BinaryStringType;
 use Contao\CoreBundle\Exception\ResponseException;
 use Contao\CoreBundle\Pagination\PaginationConfig;
 use Contao\CoreBundle\Security\ContaoCorePermissions;
 use Contao\CoreBundle\String\HtmlAttributes;
+use Doctrine\DBAL\Exception;
 use Doctrine\DBAL\Types\BinaryType;
 use Doctrine\DBAL\Types\BlobType;
 use Doctrine\DBAL\Types\Types;
+use Symfony\Component\Security\Core\Exception\AccessDeniedException;
 use Symfony\Component\Yaml\Yaml;
 
 /**
@@ -39,7 +42,9 @@ class Versions extends Controller
 
 	/**
 	 * Edit URL
-	 * @var string
+	 * @var string|null
+	 *
+	 * @deprecated Deprecated since Contao 6.1, use DcaUrlAnalyzer::getEditUrl() instead
 	 */
 	protected $strEditUrl;
 
@@ -82,9 +87,13 @@ class Versions extends Controller
 	 * Set the edit URL
 	 *
 	 * @param string $strEditUrl
+	 *
+	 * @deprecated Deprecated since Contao 6.1, edit URLs are generated when displaying versions
 	 */
 	public function setEditUrl($strEditUrl)
 	{
+		trigger_deprecation('contao/core-bundle', '6.1', 'Using "Versions::setEditUrl()" is deprecated. Edit URLs are generated when displaying versions.');
+
 		$this->strEditUrl = $strEditUrl;
 	}
 
@@ -138,12 +147,9 @@ class Versions extends Controller
 			return;
 		}
 
-		$objVersion = Database::getInstance()
-			->prepare("SELECT COUNT(*) AS count FROM tl_version WHERE fromTable=? AND pid=?")
-			->limit(1)
-			->execute($this->strTable, $this->intPid);
+		$connection = System::getContainer()->get('database_connection');
 
-		if ($objVersion->count > 0)
+		if ($connection->fetchOne('SELECT 1 FROM tl_version WHERE fromTable=? AND pid=? LIMIT 1', array($this->strTable, $this->intPid)))
 		{
 			return;
 		}
@@ -164,17 +170,13 @@ class Versions extends Controller
 		}
 
 		// Get the new record
-		$objRecord = Database::getInstance()
-			->prepare("SELECT * FROM " . $this->strTable . " WHERE id=?")
-			->limit(1)
-			->execute($this->intPid);
+		$connection = System::getContainer()->get('database_connection');
+		$data = $connection->fetchAssociative('SELECT * FROM ' . $connection->quoteSingleIdentifier($this->strTable) . ' WHERE id=?', array($this->intPid));
 
-		if ($objRecord->numRows < 1 || $objRecord->tstamp < 1)
+		if (!$data || $data['tstamp'] < 1)
 		{
 			return;
 		}
-
-		$data = $objRecord->row();
 
 		// Remove fields that are excluded from versioning
 		foreach (array_keys($data) as $k)
@@ -185,6 +187,21 @@ class Versions extends Controller
 			}
 		}
 
+		// The active version may be an older version that has been restored
+		$serialized = serialize($data);
+		$active = $connection->fetchOne('SELECT data FROM tl_version WHERE fromTable=? AND pid=? AND active=1', array($this->strTable, $this->intPid));
+
+		if ($active === $serialized)
+		{
+			return;
+		}
+
+		$intVersion = $this->storeVersion($serialized, $this->getVersionDescription($data), $blnHideUser);
+		$this->onVersionCreated($intVersion, $data);
+	}
+
+	private function getVersionDescription(array $data): string
+	{
 		$strDescription = '';
 
 		if (!empty($data['title']))
@@ -202,15 +219,7 @@ class Versions extends Controller
 		elseif (!empty($data['headline']))
 		{
 			$chunks = StringUtil::deserialize($data['headline']);
-
-			if (\is_array($chunks) && isset($chunks['value']))
-			{
-				$strDescription = $chunks['value'];
-			}
-			else
-			{
-				$strDescription = $data['headline'];
-			}
+			$strDescription = \is_array($chunks) && isset($chunks['value']) ? $chunks['value'] : $data['headline'];
 		}
 		elseif (!empty($data['selector']))
 		{
@@ -229,23 +238,25 @@ class Versions extends Controller
 			->getLength()
 		;
 
-		$db = Database::getInstance();
-		$strDescription = mb_substr($strDescription, 0, $length);
+		return mb_substr($strDescription, 0, $length);
+	}
 
-		$intId = $db
-			->prepare("INSERT INTO tl_version (pid, tstamp, version, fromTable, username, userid, description, editUrl, active, data) VALUES (?, ?, IFNULL((SELECT MAX(version) FROM (SELECT version FROM tl_version WHERE pid=? AND fromTable=?) v), 0) + 1, ?, ?, ?, ?, ?, 1, ?)")
-			->execute($this->intPid, time(), $this->intPid, $this->strTable, $this->strTable, $blnHideUser ? null : $this->getUsername(), $blnHideUser ? 0 : $this->getUserId(), $strDescription, $this->getEditUrl(), serialize($data))
-			->insertId;
+	private function storeVersion(string $serialized, string $strDescription, bool $blnHideUser): int
+	{
+		$connection = System::getContainer()->get('database_connection');
+		$connection->executeStatement(
+			"INSERT INTO tl_version (pid, tstamp, version, fromTable, username, userid, description, active, data) VALUES (?, ?, IFNULL((SELECT MAX(version) FROM (SELECT version FROM tl_version WHERE pid=? AND fromTable=?) v), 0) + 1, ?, ?, ?, ?, 1, ?)",
+			array($this->intPid, time(), $this->intPid, $this->strTable, $this->strTable, $blnHideUser ? null : $this->getUsername(), $blnHideUser ? 0 : $this->getUserId(), $strDescription, $serialized)
+		);
 
-		$db
-			->prepare("UPDATE tl_version SET active=0 WHERE pid=? AND fromTable=? AND id!=?")
-			->execute($this->intPid, $this->strTable, $intId);
+		$intId = $connection->lastInsertId();
+		$connection->executeStatement('UPDATE tl_version SET active=0 WHERE pid=? AND fromTable=? AND id!=?', array($this->intPid, $this->strTable, $intId));
 
-		$intVersion = $db
-			->prepare("SELECT version FROM tl_version WHERE id=?")
-			->execute($intId)
-			->version;
+		return (int) $connection->fetchOne('SELECT version FROM tl_version WHERE id=?', array($intId));
+	}
 
+	private function onVersionCreated(int $intVersion, array $data): void
+	{
 		// Trigger the oncreate_version_callback
 		if (\is_array($GLOBALS['TL_DCA'][$this->strTable]['config']['oncreate_version_callback'] ?? null))
 		{
@@ -676,180 +687,138 @@ class Versions extends Controller
 	 */
 	public static function addToTemplate(BackendTemplate $objTemplate)
 	{
-		$arrVersions = array();
-		$params = array();
+		$container = System::getContainer();
+		$security = $container->get('security.helper');
+		$query = $container->get('database_connection')->createQueryBuilder()->from('tl_version');
 
-		$security = System::getContainer()->get('security.helper');
-		$isAdmin = $security->isGranted('ROLE_ADMIN');
-
-		if (!$isAdmin)
+		if (!$security->isGranted('ROLE_ADMIN'))
 		{
 			$user = $security->getUser();
-			$params[] = $user instanceof BackendUser ? $user->id : 0;
+			$query->where('userid=:userid')->setParameter('userid', $user instanceof BackendUser ? $user->id : 0);
 		}
 
-		$objDatabase = Database::getInstance();
-
 		// Get the total number of versions
-		$objTotal = $objDatabase->prepare("SELECT COUNT(*) AS count FROM tl_version WHERE editUrl IS NOT NULL" . (!$isAdmin ? " AND userid=?" : ""))
-								->execute(...$params);
-
-		$pagination = System::getContainer()->get('contao.pagination.factory')->create(
-			(new PaginationConfig('vp', $objTotal->count, 15))
+		$total = $query->select('COUNT(*)')->fetchOne();
+		$pagination = $container->get('contao.pagination.factory')->create(
+			(new PaginationConfig('vp', $total, 15))
 				->withIgnoreOutOfBounds()
 				->withPageRange(7)
 		);
 
-		$intOffset = $pagination->getOffset();
-
 		// Create the pagination menu
-		$objTemplate->pagination = System::getContainer()->get('twig')->render('@Contao/backend/component/_pagination.html.twig', array('pagination' => $pagination));
+		$objTemplate->pagination = $container->get('twig')->render('@Contao/backend/component/_pagination.html.twig', array('pagination' => $pagination));
 
 		// Get the versions
-		$objVersions = $objDatabase->prepare("SELECT pid, tstamp, version, fromTable, username, userid, description, editUrl, active FROM tl_version WHERE editUrl IS NOT NULL" . (!$isAdmin ? " AND userid=?" : "") . " ORDER BY tstamp DESC, pid, version DESC")
-								   ->limit(15, $intOffset)
-								   ->execute(...$params);
+		$rows = $query->select('pid', 'tstamp', 'version', 'fromTable', 'username', 'userid', 'description', 'active')
+			->orderBy('tstamp', 'DESC')
+			->addOrderBy('pid')
+			->addOrderBy('version', 'DESC')
+			->setFirstResult($pagination->getOffset())
+			->setMaxResults(15)
+			->fetchAllAssociative();
 
-		$security = System::getContainer()->get('security.helper');
-		$request = System::getContainer()->get('request_stack')->getCurrentRequest();
-		$urlGenerator = System::getContainer()->get('router');
-		$translator = System::getContainer()->get('translator');
+		$versions = array();
 
-		while ($objVersions->next())
+		foreach ($rows as $row)
 		{
-			// Hide profile changes if the user does not have access to the "user" module (see #1309)
-			if ($objVersions->fromTable == 'tl_user' && !$security->isGranted(ContaoCorePermissions::USER_CAN_ACCESS_MODULE, 'user'))
+			if ($version = self::prepareVersion($row))
 			{
-				continue;
+				$versions[] = $version;
 			}
-
-			$arrRow = $objVersions->row();
-
-			// Add some parameters
-			$arrRow['from'] = max($objVersions->version - 1, 1); // see #4828
-			$arrRow['to'] = $objVersions->version;
-			$arrRow['date'] = date(Config::get('datimFormat'), $objVersions->tstamp);
-			$arrRow['description'] = StringUtil::substr($arrRow['description'], 32);
-			$arrRow['shortTable'] = StringUtil::substr($arrRow['fromTable'], 18); // see #5769
-
-			if (isset($arrRow['editUrl']))
-			{
-				// Adjust the edit URL of files in case they have been renamed (see #671)
-				if ($arrRow['fromTable'] == 'tl_files' && ($filesModel = FilesModel::findById($arrRow['pid'])))
-				{
-					$arrRow['editUrl'] = preg_replace('/id=[^&]+/', 'id=' . $filesModel->path, $arrRow['editUrl']);
-				}
-
-				$arrRow['editUrl'] = $request->getBasePath() . '/' . preg_replace(array('/&(amp;)?popup=1/', '/&(amp;)?rt=[^&]+/'), array('', '&rt=' . htmlspecialchars(System::getContainer()->get('contao.csrf.token_manager')->getDefaultTokenValue(), ENT_QUOTES | ENT_SUBSTITUTE | ENT_HTML5)), ltrim($arrRow['editUrl'], '/'));
-			}
-
-			$arrVersions[] = $arrRow;
 		}
 
-		$arrVersions = array_values($arrVersions);
+		$objTemplate->versions = $versions;
+	}
 
-		foreach ($arrVersions as $k=>$v)
+	private static function prepareVersion(array $row): array|null
+	{
+		$container = System::getContainer();
+		$table = $row['fromTable'];
+		$id = (int) $row['pid'];
+
+		// Hide profile changes if the user does not have access to the "user" module (see #1309)
+		if ($table == 'tl_user' && !$container->get('security.helper')->isGranted(ContaoCorePermissions::USER_CAN_ACCESS_MODULE, 'user'))
 		{
-			try
-			{
-				// Mark deleted versions (see #4336)
-				$objDeleted = $objDatabase->prepare("SELECT COUNT(*) AS count FROM " . $v['fromTable'] . " WHERE id=?")
-										  ->execute($v['pid']);
+			return null;
+		}
 
-				$arrVersions[$k]['deleted'] = $objDeleted->count < 1;
-			}
-			catch (\Exception $e)
-			{
-				// Probably a disabled module
-				unset($arrVersions[$k]);
-				continue;
-			}
+		try
+		{
+			// Mark deleted versions (see #4336)
+			$connection = $container->get('database_connection');
+			$row['deleted'] = !$connection->fetchOne('SELECT 1 FROM ' . $connection->quoteSingleIdentifier($table) . ' WHERE id=?', array($id));
 
 			// Skip deleted files (see #8480)
-			if (($v['fromTable'] ?? null) == 'tl_files' && ($arrVersions[$k]['deleted'] ?? null))
+			if ($row['deleted'] && $table == 'tl_files')
 			{
-				unset($arrVersions[$k]);
-				continue;
+				return null;
 			}
 
-			$operations = System::getContainer()->get('contao.data_container.operations_builder')->initialize('tl_version');
-
-			if ($arrVersions[$k]['deleted'] ?? null)
-			{
-				$operations->append(array(
-					'label' => $translator->trans('MSC.restore', array(), 'contao_default'),
-					'href' => $urlGenerator->generate('contao_backend', array('do' => 'undo')),
-					'icon' => 'undo.svg',
-					'attribtues' => new HtmlAttributes('data-contao--deeplink-target="primary"'),
-				));
-			}
-			else
-			{
-				$operations->append(array(
-					'label' => $translator->trans('MSC.editElement', array(), 'contao_default'),
-					'href' => $v['editUrl'] ?? null,
-					'icon' => ($v['editUrl'] ?? null) ? 'edit.svg' : 'edit--disabled.svg',
-				));
-
-				$operations->append(array(
-					'label' => $translator->trans('MSC.showDifferences', array(), 'contao_default'),
-					'href' => $v['to'] > 1 ? $v['editUrl'] . '&from=' . $v['from'] . '&to=' . $v['to'] . '&versions=1' ?? null : null,
-					'icon' => $v['to'] > 1 ? 'diff.svg' : 'diff--disabled.svg',
-					'attributes' => (new HtmlAttributes())->set('onclick', "Backend.openModalIframe({title:'" . $translator->trans('MSC.recordOfTable', array($v['pid'], $v['fromTable']), 'contao_default') . "',url:`\${this.href}&popup=1`});return false"),
-				));
-			}
-
-			$arrVersions[$k]['operations'] = $operations;
+			$row['editUrl'] = $row['deleted'] ? null : $container->get('contao.data_container.dca_url_analyzer')->getEditUrl($table, $id);
+		}
+		catch (AccessDeniedException|Exception $e)
+		{
+			// The module may be disabled or inaccessible
+			return null;
 		}
 
-		$objTemplate->versions = $arrVersions;
+		// Add some parameters
+		$row['from'] = max($row['version'] - 1, 1); // see #4828
+		$row['to'] = $row['version'];
+		$row['date'] = date(Config::get('datimFormat'), $row['tstamp']);
+		$row['description'] = StringUtil::substr($row['description'], 32);
+		$row['shortTable'] = StringUtil::substr($table, 18); // see #5769
+		$row['operations'] = self::getVersionOperations($row);
+
+		return $row;
+	}
+
+	private static function getVersionOperations(array $v): DataContainerOperationsBuilder
+	{
+		$translator = System::getContainer()->get('translator');
+		$operations = System::getContainer()->get('contao.data_container.operations_builder')->initialize('tl_version');
+		$compare = $v['editUrl'] && $v['to'] > 1;
+
+		if ($v['deleted'])
+		{
+			$operations->append(array(
+				'label' => $translator->trans('MSC.restore', array(), 'contao_default'),
+				'href' => System::getContainer()->get('router')->generate('contao_backend', array('do' => 'undo')),
+				'icon' => 'undo.svg',
+				'attributes' => new HtmlAttributes('data-contao--deeplink-target="primary"'),
+			));
+		}
+		else
+		{
+			$operations->append(array(
+				'label' => $translator->trans('MSC.editElement', array(), 'contao_default'),
+				'href' => $v['editUrl'],
+				'icon' => $v['editUrl'] ? 'edit.svg' : 'edit--disabled.svg',
+			));
+
+			$operations->append(array(
+				'label' => $translator->trans('MSC.showDifferences', array(), 'contao_default'),
+				'href' => $compare ? $v['editUrl'] . '&from=' . $v['from'] . '&to=' . $v['to'] . '&versions=1' : null,
+				'icon' => $compare ? 'diff.svg' : 'diff--disabled.svg',
+				'attributes' => (new HtmlAttributes())->set('onclick', "Backend.openModalIframe({title:'" . $translator->trans('MSC.recordOfTable', array($v['pid'], $v['fromTable']), 'contao_default') . "',url:`\${this.href}&popup=1`});return false"),
+			));
+		}
+
+		return $operations;
 	}
 
 	/**
 	 * Return the edit URL
 	 *
-	 * @return string
+	 * @return string|null
+	 *
+	 * @deprecated Deprecated since Contao 6.1, use DcaUrlAnalyzer::getEditUrl() instead
 	 */
 	protected function getEditUrl()
 	{
-		if ($this->strEditUrl !== null)
-		{
-			return $this->strEditUrl;
-		}
+		trigger_deprecation('contao/core-bundle', '6.1', 'Using "Versions::getEditUrl()" is deprecated. Use "DcaUrlAnalyzer::getEditUrl()" instead.');
 
-		$pairs = array();
-		$request = System::getContainer()->get('request_stack')->getCurrentRequest();
-
-		parse_str($request->server->get('QUERY_STRING'), $pairs);
-
-		unset($pairs['rt'], $pairs['revise']);
-
-		// Adjust the URL of the "personal data" module (see #7987)
-		if (isset($pairs['do']) && $pairs['do'] == 'login')
-		{
-			$user = System::getContainer()->get('security.helper')->getUser();
-
-			$pairs['do'] = 'user';
-			$pairs['id'] = $user instanceof BackendUser ? $user->id : 0;
-		}
-
-		if (isset($pairs['act']))
-		{
-			// Save the real edit URL if the visibility is toggled via Ajax
-			if ($pairs['act'] == 'toggle')
-			{
-				$pairs['act'] = 'edit';
-			}
-
-			// Correct the URL in "edit|override multiple" mode (see #7745)
-			if ($pairs['act'] == 'editAll' || $pairs['act'] == 'overrideAll')
-			{
-				$pairs['act'] = 'edit';
-				$pairs['id'] = $this->intPid;
-			}
-		}
-
-		return ltrim($request->getPathInfo(), '/') . '?' . http_build_query($pairs, '', '&', PHP_QUERY_RFC3986);
+		return $this->strEditUrl ?? System::getContainer()->get('contao.data_container.dca_url_analyzer')->getEditUrl($this->strTable, $this->intPid);
 	}
 
 	/**

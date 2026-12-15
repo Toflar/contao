@@ -33,7 +33,7 @@ use Symfony\Component\Filesystem\Path;
  *     $user = new UserModel();
  *     $user->name = 'Leo Feyer';
  *     $user->city = 'Wuppertal';
- *     $user->save();
+ *     $modelManager->save($user);
  *
  *     // Read
  *     $user = UserModel::findByCity('Wuppertal');
@@ -569,120 +569,45 @@ abstract class Model
 	 *
 	 * @return static The model object
 	 *
-	 * @throws \InvalidArgumentException If an argument is passed
-	 * @throws \RuntimeException         If the model cannot be saved
+	 * @deprecated Deprecated since Contao 6.1, use ModelManager::save() instead
 	 */
 	public function save()
 	{
-		// The instance cannot be saved
+		trigger_deprecation('contao/core-bundle', '6.1', 'Using "Model::save()" is deprecated and will no longer work in Contao 7. Use "ModelManager::save()" instead.');
+
+		System::getContainer()->get('contao.model.manager')->save($this);
+
+		return $this;
+	}
+
+	/**
+	 * @internal
+	 */
+	public function getModifiedFieldsForSave(): array
+	{
 		if ($this->blnPreventSaving)
 		{
 			throw new \RuntimeException('The model instance has been detached and cannot be saved');
 		}
 
-		$objDatabase = Database::getInstance();
-		$objDca = DcaExtractor::getInstance(static::$strTable);
-		$arrFields = $objDatabase->getFieldNames(static::$strTable);
-		$arrRow = $this->row();
+		return $this->arrModified;
+	}
 
-		// Combine virtual fields
-		$arrRow = System::getContainer()->get('contao.data_container.virtual_fields_handler')->combineFields($arrRow, static::$strTable);
+	/**
+	 * @internal
+	 */
+	public function prepareSave(array $data): array
+	{
+		return $this->preSave($data);
+	}
 
-		// The model is in the registry
-		if (Registry::getInstance()->isRegistered($this))
-		{
-			$arrSet = array();
-			$arrTypes = array();
-
-			// Mark virtual field targets as modified, if virtual field is modified
-			foreach ($objDca->getVirtualFields() as $virtualField => $target)
-			{
-				if (\array_key_exists($virtualField, $this->arrModified))
-				{
-					$this->arrModified[$target] = $arrRow[$target];
-				}
-			}
-
-			// Only update modified fields
-			foreach ($this->arrModified as $k=>$v)
-			{
-				// Only set fields that exist in the DB
-				if (\in_array($k, $arrFields))
-				{
-					$arrSet[$k] = $arrRow[$k];
-				}
-			}
-
-			$arrSet = $this->preSave($arrSet);
-
-			// No modified fields
-			if (empty($arrSet))
-			{
-				return $this;
-			}
-
-			// Ensure JSON data type for virtual field targets when saving to database
-			$arrTypes = array_map(static fn (string $k) => \in_array($k, $objDca->getVirtualTargets()) ? Types::JSON : null, array_keys($arrSet));
-
-			// Track primary key changes
-			$intPk = $this->arrModified[static::$strPk] ?? $this->{static::$strPk};
-
-			if ($intPk === null)
-			{
-				throw new \RuntimeException('The primary key has not been set');
-			}
-
-			// Update the row
-			$objDatabase->prepare("UPDATE " . static::$strTable . " %s WHERE " . Database::quoteIdentifier(static::$strPk) . " = ?")
-						->set($arrSet)
-						->query('', array(...array_values($arrSet), $intPk), array_values($arrTypes));
-
-			$this->postSave(self::UPDATE);
-			$this->arrModified = array(); // reset after postSave()
-		}
-
-		// The model is not yet in the registry
-		else
-		{
-			$arrSet = $arrRow;
-
-			// Remove fields that do not exist in the DB
-			foreach ($arrSet as $k=>$v)
-			{
-				if (!\in_array($k, $arrFields))
-				{
-					unset($arrSet[$k]);
-				}
-			}
-
-			$arrSet = $this->preSave($arrSet);
-
-			// No modified fields
-			if (empty($arrSet))
-			{
-				return $this;
-			}
-
-			// Ensure JSON data type for virtual field targets when saving to database
-			$arrTypes = array_map(static fn (string $k) => \in_array($k, $objDca->getVirtualTargets()) ? Types::JSON : null, array_keys($arrSet));
-
-			// Insert a new row
-			$stmt = $objDatabase->prepare("INSERT INTO " . static::$strTable . " %s")
-								->set($arrSet)
-								->query('', array_values($arrSet), array_values($arrTypes));
-
-			if (static::$strPk == 'id')
-			{
-				$this->id = (int) $stmt->insertId;
-			}
-
-			$this->postSave(self::INSERT);
-			$this->arrModified = array(); // reset after postSave()
-
-			Registry::getInstance()->register($this);
-		}
-
-		return $this;
+	/**
+	 * @internal
+	 */
+	public function completeSave(int $type): void
+	{
+		$this->postSave($type);
+		$this->arrModified = array(); // reset after postSave()
 	}
 
 	/**
